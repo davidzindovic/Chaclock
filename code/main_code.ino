@@ -1,5 +1,3 @@
-
-
 /*
 Navodila za uporabo:
 Poveži napravo na napajanje in se poveži na "Začasni wifi" omrežje, za katerega velja
@@ -35,9 +33,10 @@ ponastavi in začne normalno obratovati. Navedeni postopek bo potrebno ponoviti 
 #include <Adafruit_NeoPixel.h>
 #include <ESP8266HTTPClient.h>
 #include <ESP8266WebServer.h>
+#include <ESP8266mDNS.h>
 #include <EEPROM.h>
 
-#define LED_PIN D6
+#define LED_PIN 12
 #define LED_ON_PIN 12
 int LED_NUM=21;
 int FADE_STEPS=3;
@@ -65,7 +64,19 @@ bool testWifi(void);
 void launchWeb(void);
 void setupAP(void);
 
-ESP8266WebServer server(80);
+ESP8266WebServer server(80); //strežnik za začetno nastavitev wifija (samo v načinu dostopne točke)
+ESP8266WebServer web(80);    //strežnik za upravljanje s telefona (ko je ura povezana na domači wifi)
+
+bool led_vklopljena=true;     //false = ura je ugasnjena na daljavo (LED ne svetijo)
+bool kontrola_zagnana=false;
+bool cas_nastavljen=false;
+bool ntp_zagnan=false;
+const int EEPROM_LED_STANJE=100; //bajti 0-95 so wifi podatki; 1 = vklopljeno, 2 = izklopljeno
+//urnik (bajti 101-105): 101 = omogočen (1), 102/103 = začetek ura/minuta, 104/105 = konec ura/minuta
+bool urnik_omogocen=false;
+int urnik_od=7*60;   //minute od polnoči (privzeto 7:00)
+int urnik_do=23*60;  //privzeto 23:00
+bool prej_aktivna=true;
 //
 
 int ure,minute,sekunde,cajt,fade_time,n,led_min,led_h,minute_prej,ure_prej,minute_pred_resetom;
@@ -80,7 +91,7 @@ Color yellow=Color(255,255,0);*/
 //int zacetek_dneva=25200; //7:00
 //int konec_dneva=82800;//23:00 - resetiramo millis tako, da ob zac. dneva resetiramo esp
 int zajem_casa=1;
-const long utcOffsetInSeconds = 3600;
+const long utcOffsetInSeconds = 0; //NTP vrne UTC; zamik (CET/CEST) izračunamo sami glede na datum
 //int spanec=0;
 int prekinitev=0;//prekinitev je za to da se pri animaciji cas ne osvezi prezgodaj
 int tsca=0;//T.S.C.A=time_switch_color_animation||spremenljivka za lep prehod med barvami minutnega kazalca pri funk time_switch_color_picker()
@@ -197,14 +208,14 @@ void createWebServer(){
         //Serial.println("writing eeprom ssid:");
         for (int i = 0; i < qsid.length(); ++i)
         {
-          EEPROM.write(i+1, qsid[i]);
+          EEPROM.write(i, qsid[i]);
           //Serial.print("Wrote: ");
           //Serial.println(qsid[i]);
         }
         //Serial.println("writing eeprom pass:");
         for (int i = 0; i < qpass.length(); ++i)
         {
-          EEPROM.write(32 + i+1, qpass[i]);
+          EEPROM.write(32 + i, qpass[i]);
           //Serial.print("Wrote: ");
           //Serial.println(qpass[i]);
         }
@@ -300,27 +311,160 @@ ure = timeClient.getHours();
 minute = timeClient.getMinutes();
 sekunde = timeClient.getSeconds();*/
 delay(10);
-WiFi.disconnect();
+//povezava je vzpostavljena (po nastavitvi prek dostopne točke): ugasni dostopno točko, wifi ostane povezan
+connection=1;
+WiFi.softAPdisconnect(true);
+server.stop();
 }
 
-void spletni_cas()
+
+//~~~~ poletni/zimski čas (EU: od zadnje nedelje v marcu do zadnje nedelje v oktobru, ob 01:00 UTC) ~~~~
+long dnevi_od_datuma(int y,int m,int d) //dnevi od 1.1.1970
 {
-
-wifi_temporary();
-
-while ( WiFi.status() != WL_CONNECTED ) {
-delay ( 500 );
-//Serial.print ( "." );
+  y-=(m<=2);
+  long era=(y>=0?y:y-399)/400;
+  long yoe=y-era*400;
+  long doy=(153*(m+(m>2?-3:9))+2)/5+d-1;
+  long doe=yoe*365+yoe/4-yoe/100+doy;
+  return era*146097+doe-719468;
 }
-timeClient.begin();
 
-timeClient.update();
-//delay(1);
-ure = timeClient.getHours();//poseben primer popravljen (21:44:50)
-minute = timeClient.getMinutes();
-sekunde = timeClient.getSeconds();
-//delay(1);
-WiFi.disconnect();
+int zadnja_nedelja(int y,int m) //dan v mesecu (marec/oktober imata 31 dni)
+{
+  long dn=dnevi_od_datuma(y,m,31);
+  int dow=(dn+4)%7; //0=nedelja (1.1.1970 je bil četrtek)
+  return 31-dow;
+}
+
+long zamik_cez_leto(unsigned long utc) //vrne 3600 (CET) ali 7200 (CEST)
+{
+  long dnevi=utc/86400;
+  int y=1970+dnevi/365;
+  while(dnevi_od_datuma(y,1,1)>dnevi) y--;
+  while(dnevi_od_datuma(y+1,1,1)<=dnevi) y++;
+  unsigned long zacetek=(unsigned long)dnevi_od_datuma(y,3,zadnja_nedelja(y,3))*86400UL+3600UL;
+  unsigned long konec=(unsigned long)dnevi_od_datuma(y,10,zadnja_nedelja(y,10))*86400UL+3600UL;
+  return (utc>=zacetek && utc<konec)?7200:3600;
+}
+
+void nastavi_cas_iz_ntp()
+{
+  unsigned long utc=timeClient.getEpochTime();
+  unsigned long lokalno=utc+zamik_cez_leto(utc);
+  ure=(lokalno%86400UL)/3600;
+  minute=(lokalno%3600UL)/60;
+  sekunde=lokalno%60;
+}
+
+bool led_aktivna() //ali LED trenutno smejo svetiti (ročni vklop in urnik)
+{
+  if(!led_vklopljena) return false;
+  if(!urnik_omogocen || !cas_nastavljen) return true;
+  int t=ure*60+minute;
+  if(urnik_od==urnik_do) return true;
+  if(urnik_od<urnik_do) return (t>=urnik_od && t<urnik_do);
+  return (t>=urnik_od || t<urnik_do); //okno čez polnoč, npr. 18:00-06:00
+}
+
+String cas_v_niz(int min_od_polnoci)
+{
+  int h=min_od_polnoci/60,m=min_od_polnoci%60;
+  return String(h<10?"0":"")+String(h)+":"+String(m<10?"0":"")+String(m);
+}
+
+int niz_v_cas(String a,int privzeto) //"HH:MM" -> minute od polnoči
+{
+  int d=a.indexOf(':');
+  if(d<1) return privzeto;
+  int h=a.substring(0,d).toInt(),m=a.substring(d+1).toInt();
+  if(h<0||h>23||m<0||m>59) return privzeto;
+  return h*60+m;
+}
+
+void shrani_urnik()
+{
+  EEPROM.write(101,urnik_omogocen?1:2);
+  EEPROM.write(102,urnik_od/60);EEPROM.write(103,urnik_od%60);
+  EEPROM.write(104,urnik_do/60);EEPROM.write(105,urnik_do%60);
+  EEPROM.commit();
+}
+
+void preberi_urnik()
+{
+  urnik_omogocen=(EEPROM.read(101)==1);
+  int oh=EEPROM.read(102),om=EEPROM.read(103),kh=EEPROM.read(104),km=EEPROM.read(105);
+  if(oh<=23&&om<=59&&kh<=23&&km<=59){urnik_od=oh*60+om;urnik_do=kh*60+km;}
+}
+
+String kontrolna_stran()
+{
+  String h="<!DOCTYPE HTML><html><head><meta charset='utf-8'>";
+  h+="<meta name='viewport' content='width=device-width,initial-scale=1'><title>Ambientalna ura</title>";
+  h+="<style>body{font-family:sans-serif;text-align:center;margin:0;padding:24px;background:#222;color:#eee}";
+  h+="button{font-size:1.6em;padding:22px 0;width:100%;max-width:340px;border:0;border-radius:14px;margin:10px 0;color:#fff}";
+  h+=".on{background:#2e8b57}.off{background:#b03a3a}</style></head><body>";
+  h+="<h2>Ambientalna ura</h2>";
+  h+="<p>Čas: ";
+  h+=String(ure)+":"+(minute<10?"0":"")+String(minute);
+  h+="<br>Stanje: ";
+  if(!led_vklopljena) h+="ugasnjena (ročno)";
+  else if(!led_aktivna()) h+="ugasnjena (izven urnika)";
+  else h+="sveti";
+  h+="</p>";
+  h+="<form method='POST' action='/vklop'><button class='on'>Vklopi</button></form>";
+  h+="<form method='POST' action='/izklop'><button class='off'>Izklopi</button></form>";
+  h+="<hr><h3>Urnik</h3><form method='POST' action='/urnik'>";
+  h+="<p><label><input type='checkbox' name='om' value='1'";
+  h+=urnik_omogocen?" checked":"";
+  h+="> Uporabi urnik</label></p>";
+  h+="<p>Prižgi ob: <input type='time' name='od' value='"+cas_v_niz(urnik_od)+"'></p>";
+  h+="<p>Ugasni ob: <input type='time' name='do' value='"+cas_v_niz(urnik_do)+"'></p>";
+  h+="<button class='on'>Shrani urnik</button></form>";
+  h+="</body></html>";
+  return h;
+}
+
+void nastavi_led(bool vklop)
+{
+  led_vklopljena=vklop;
+  EEPROM.write(EEPROM_LED_STANJE,vklop?1:2);
+  EEPROM.commit();
+  if(!vklop){pixels.clear();pixels.show();}
+}
+
+void zazeni_kontrolo()
+{
+  web.on("/", HTTP_GET, []() { web.send(200, "text/html", kontrolna_stran()); });
+  web.on("/vklop", HTTP_POST, []() { nastavi_led(true); web.sendHeader("Location","/"); web.send(303,"text/plain",""); });
+  web.on("/izklop", HTTP_POST, []() { nastavi_led(false); web.sendHeader("Location","/"); web.send(303,"text/plain",""); });
+  web.on("/urnik", HTTP_POST, []() {
+    urnik_omogocen=(web.arg("om")=="1");
+    urnik_od=niz_v_cas(web.arg("od"),urnik_od);
+    urnik_do=niz_v_cas(web.arg("do"),urnik_do);
+    shrani_urnik();
+    web.sendHeader("Location","/"); web.send(303,"text/plain","");
+  });
+  web.begin();
+  if(MDNS.begin("chaclock")){MDNS.addService("http","tcp",80);} //dostop: http://chaclock.local
+  kontrola_zagnana=true;
+}
+
+bool spletni_cas()
+{
+  if(WiFi.status()!=WL_CONNECTED)
+  {
+    if(cas_nastavljen) return false; //izpad routerja: ura teče naprej, osvežitev čez 5 min (wifi se sam poveže nazaj)
+    wifi_temporary();
+  }
+  if(!kontrola_zagnana) zazeni_kontrolo();
+  if(!ntp_zagnan){timeClient.begin();ntp_zagnan=true;}
+  int poskusi=cas_nastavljen?1:5;
+  for(int i=0;i<poskusi;i++)
+  {
+    if(timeClient.forceUpdate()){nastavi_cas_iz_ntp();cas_nastavljen=true;return true;}
+    delay(200);
+  }
+  return false;
 }
 
 
@@ -335,6 +479,8 @@ void setup() {
 pixels.begin();
 WiFi.disconnect();
 EEPROM.begin(512); //Initialasing EEPROM
+led_vklopljena=(EEPROM.read(EEPROM_LED_STANJE)!=2); //spomni se stanja po izpadu elektrike
+preberi_urnik();
 delay(10);
 //led_min=15;led_h=17;
 //for(int c=0;c<10;c++)
@@ -345,20 +491,17 @@ delay(10);
 
 
 void loop() {
-
-  //main_fade();
-//if ((WiFi.status() == WL_CONNECTED))
-  //while(connection==1){////Serial.println("dela");delay(5000);  
   ura();
-  if(q==1){
-    pixels.show();delay(1);pixels.clear();////Serial.println("izpisujem");} 
+  bool aktivna=led_aktivna();
+  if(!aktivna && prej_aktivna){pixels.clear();pixels.show();} //pravkar ugasnjeno (ročno ali po urniku)
+  prej_aktivna=aktivna;
+  if(q==1 && aktivna){
+    pixels.show();delay(1);pixels.clear();
   }
   else{q=0;}
-  while(connection!=1){
-  //  delay(10000);
-  //minute=5;
-  //time_switch_ure();delay(5000);
-  }}
+  if(kontrola_zagnana){web.handleClient();MDNS.update();}
+  while(connection!=1){yield();}
+}
 
 void ura()
 { led_min=minute/5+9;
@@ -366,19 +509,22 @@ void ura()
     led_h=ure-1+9;
     if(led_h>20){led_h=led_h-12;}
     if(led_min>20){led_min-=12;}
-  if(zajem_casa==1){spletni_cas();zajem_casa=0;}
+  if(zajem_casa==1){
+    if(!spletni_cas() && !cas_nastavljen){cas_odvzema=millis()-290000UL;} //prvi čas še ni prejet: ponovi čez ~10 s
+    zajem_casa=0;
+  }
   cas=millis();
   if((cas-cass)>=1000){cass=cas;sekunde++;}
   //if (cas>=1000){ sekunde = sekunde + cas;cas=0;}//mozno da pri teh ifih vseeno gre v led ura, če se npr. izvede vrhni if
-  if (sekunde>=60){minute++;sekunde=0;time_switch_minute();}
+  if (sekunde>=60){minute++;sekunde=0;if(led_aktivna())time_switch_minute();}
   if (cas-cas_odvzema>300000){cas_odvzema=cas;zajem_casa=1;}
-  if (minute==60){ure++;minute=0;time_switch_ure();/*zajem_casa=1;*/}//začasno zakomentiran refresh ob vsaki uri, ker se itak refresha na 5 min
+  if (minute==60){ure++;minute=0;if(led_aktivna())time_switch_ure();/*zajem_casa=1;*/}//začasno zakomentiran refresh ob vsaki uri, ker se itak refresha na 5 min
   //if (minute-minute_pred_resetom>=10){minute_pred_resetom=minute;wifi_temporary();}
   else if (ure==24){ure=0;}
   else
   {
     ////Serial.println("|||||||izvedla se bo led ura||||||||");
-    led_ura();
+    if(led_aktivna())led_ura();
   }
   cajt=(ure*3600)+minute*60+sekunde;
  // if(cajt=>konec_dneva){fade_out_loop();}
