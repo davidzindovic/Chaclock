@@ -77,6 +77,9 @@ bool urnik_omogocen=false;
 int urnik_od=7*60;   //minute od polnoči (privzeto 7:00)
 int urnik_do=23*60;  //privzeto 23:00
 bool prej_aktivna=true;
+//svetlost (bajt 106): 1-100 % ; privzeto 50 %
+const int EEPROM_SVETLOST=106;
+int svetlost=50;     //nastavljena svetlost v odstotkih
 //
 
 int ure,minute,sekunde,cajt,fade_time,n,led_min,led_h,minute_prej,ure_prej,minute_pred_resetom;
@@ -396,6 +399,23 @@ void preberi_urnik()
   if(oh<=23&&om<=59&&kh<=23&&km<=59){urnik_od=oh*60+om;urnik_do=kh*60+km;}
 }
 
+void uporabi_svetlost() //prenese nastavljeno svetlost (%) na LED trak; barve ostanejo enake
+{
+  pixels.setBrightness((svetlost*255)/100);
+}
+
+void shrani_svetlost()
+{
+  EEPROM.write(EEPROM_SVETLOST,svetlost);
+  EEPROM.commit();
+}
+
+void preberi_svetlost()
+{
+  int v=EEPROM.read(EEPROM_SVETLOST);
+  svetlost=(v>=1&&v<=100)?v:50; //neveljavno/neshranjeno -> privzeto 50 %
+}
+
 String kontrolna_stran()
 {
   String h="<!DOCTYPE HTML><html><head><meta charset='utf-8'>";
@@ -413,6 +433,10 @@ String kontrolna_stran()
   h+="</p>";
   h+="<form method='POST' action='/vklop'><button class='on'>Vklopi</button></form>";
   h+="<form method='POST' action='/izklop'><button class='off'>Izklopi</button></form>";
+  h+="<hr><h3>Svetlost</h3><form method='POST' action='/svetlost'>";
+  h+="<p><input type='range' name='b' min='1' max='100' value='"+String(svetlost)+"' style='width:100%;max-width:340px' ";
+  h+="oninput=\"document.getElementById('bv').textContent=this.value\"> <br><b><span id='bv'>"+String(svetlost)+"</span> %</b></p>";
+  h+="<button class='on'>Nastavi svetlost</button></form>";
   h+="<hr><h3>Urnik</h3><form method='POST' action='/urnik'>";
   h+="<p><label><input type='checkbox' name='om' value='1'";
   h+=urnik_omogocen?" checked":"";
@@ -429,6 +453,7 @@ void nastavi_led(bool vklop)
   led_vklopljena=vklop;
   EEPROM.write(EEPROM_LED_STANJE,vklop?1:2);
   EEPROM.commit();
+  uporabi_svetlost(); //nastavljena svetlost velja tudi po ponovnem vklopu
   if(!vklop){pixels.clear();pixels.show();}
 }
 
@@ -437,6 +462,15 @@ void zazeni_kontrolo()
   web.on("/", HTTP_GET, []() { web.send(200, "text/html", kontrolna_stran()); });
   web.on("/vklop", HTTP_POST, []() { nastavi_led(true); web.sendHeader("Location","/"); web.send(303,"text/plain",""); });
   web.on("/izklop", HTTP_POST, []() { nastavi_led(false); web.sendHeader("Location","/"); web.send(303,"text/plain",""); });
+  web.on("/svetlost", HTTP_POST, []() {
+    int v=web.arg("b").toInt();
+    if(v<1) v=1;
+    if(v>100) v=100;
+    svetlost=v;
+    shrani_svetlost();
+    uporabi_svetlost();
+    web.sendHeader("Location","/"); web.send(303,"text/plain","");
+  });
   web.on("/urnik", HTTP_POST, []() {
     urnik_omogocen=(web.arg("om")=="1");
     urnik_od=niz_v_cas(web.arg("od"),urnik_od);
@@ -481,6 +515,8 @@ WiFi.disconnect();
 EEPROM.begin(512); //Initialasing EEPROM
 led_vklopljena=(EEPROM.read(EEPROM_LED_STANJE)!=2); //spomni se stanja po izpadu elektrike
 preberi_urnik();
+preberi_svetlost();
+uporabi_svetlost();
 delay(10);
 //led_min=15;led_h=17;
 //for(int c=0;c<10;c++)
