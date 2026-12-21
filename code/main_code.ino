@@ -36,7 +36,7 @@ ponastavi in začne normalno obratovati. Navedeni postopek bo potrebno ponoviti 
 #include <ESP8266mDNS.h>
 #include <EEPROM.h>
 
-#define LED_PIN 12
+#define LED_PIN 12 //GPIO12 (na ploščah NodeMCU/Wemos se imenuje D6; številka deluje na vseh ploščah)
 #define LED_ON_PIN 12
 int LED_NUM=21;
 int FADE_STEPS=3;
@@ -77,9 +77,23 @@ bool urnik_omogocen=false;
 int urnik_od=7*60;   //minute od polnoči (privzeto 7:00)
 int urnik_do=23*60;  //privzeto 23:00
 bool prej_aktivna=true;
-//svetlost (bajt 106): 1-100 % ; privzeto 50 %
-const int EEPROM_SVETLOST=106;
-int svetlost=50;     //nastavljena svetlost v odstotkih
+int svetlost=100; //svetlost v odstotkih (5-100), shranjena v EEPROM bajt 106
+bool bil_povezan=true;
+
+//delay(), ki med čakanjem sproti streže spletno stran in mDNS (animacije imajo veliko delay(50) in bi sicer
+//blokirale strežnik, zato se stran odzove počasi ali sploh ne). Makro je definiran PO tej funkciji.
+void moj_delay(unsigned long ms)
+{
+  unsigned long t=millis();
+  while(true)
+  {
+    if(kontrola_zagnana){web.handleClient();MDNS.update();}
+    unsigned long d=millis()-t;
+    if(d>=ms) break;
+    delay((ms-d)>5?5:(ms-d)); //pravi delay (makro še ni definiran)
+  }
+}
+#define delay(x) moj_delay(x)
 //
 
 int ure,minute,sekunde,cajt,fade_time,n,led_min,led_h,minute_prej,ure_prej,minute_pred_resetom;
@@ -399,21 +413,19 @@ void preberi_urnik()
   if(oh<=23&&om<=59&&kh<=23&&km<=59){urnik_od=oh*60+om;urnik_do=kh*60+km;}
 }
 
-void uporabi_svetlost() //prenese nastavljeno svetlost (%) na LED trak; barve ostanejo enake
+void nastavi_svetlost(int pct,bool shrani)
 {
-  pixels.setBrightness((svetlost*255)/100);
-}
-
-void shrani_svetlost()
-{
-  EEPROM.write(EEPROM_SVETLOST,svetlost);
-  EEPROM.commit();
+  if(pct<5) pct=5;
+  if(pct>100) pct=100;
+  svetlost=pct;
+  pixels.setBrightness((255*pct)/100);
+  if(shrani){EEPROM.write(106,pct);EEPROM.commit();}
 }
 
 void preberi_svetlost()
 {
-  int v=EEPROM.read(EEPROM_SVETLOST);
-  svetlost=(v>=1&&v<=100)?v:50; //neveljavno/neshranjeno -> privzeto 50 %
+  int v=EEPROM.read(106);
+  nastavi_svetlost((v>=5&&v<=100)?v:100,false);
 }
 
 String kontrolna_stran()
@@ -434,9 +446,8 @@ String kontrolna_stran()
   h+="<form method='POST' action='/vklop'><button class='on'>Vklopi</button></form>";
   h+="<form method='POST' action='/izklop'><button class='off'>Izklopi</button></form>";
   h+="<hr><h3>Svetlost</h3><form method='POST' action='/svetlost'>";
-  h+="<p><input type='range' name='b' min='1' max='100' value='"+String(svetlost)+"' style='width:100%;max-width:340px' ";
-  h+="oninput=\"document.getElementById('bv').textContent=this.value\"> <br><b><span id='bv'>"+String(svetlost)+"</span> %</b></p>";
-  h+="<button class='on'>Nastavi svetlost</button></form>";
+  h+="<input type='range' name='s' min='5' max='100' value='"+String(svetlost)+"' style='width:90%;max-width:340px' onchange='this.form.submit()'>";
+  h+="<p>"+String(svetlost)+" %</p></form>";
   h+="<hr><h3>Urnik</h3><form method='POST' action='/urnik'>";
   h+="<p><label><input type='checkbox' name='om' value='1'";
   h+=urnik_omogocen?" checked":"";
@@ -453,8 +464,6 @@ void nastavi_led(bool vklop)
   led_vklopljena=vklop;
   EEPROM.write(EEPROM_LED_STANJE,vklop?1:2);
   EEPROM.commit();
-  uporabi_svetlost(); //nastavljena svetlost velja tudi po ponovnem vklopu
-  if(!vklop){pixels.clear();pixels.show();}
 }
 
 void zazeni_kontrolo()
@@ -463,12 +472,7 @@ void zazeni_kontrolo()
   web.on("/vklop", HTTP_POST, []() { nastavi_led(true); web.sendHeader("Location","/"); web.send(303,"text/plain",""); });
   web.on("/izklop", HTTP_POST, []() { nastavi_led(false); web.sendHeader("Location","/"); web.send(303,"text/plain",""); });
   web.on("/svetlost", HTTP_POST, []() {
-    int v=web.arg("b").toInt();
-    if(v<1) v=1;
-    if(v>100) v=100;
-    svetlost=v;
-    shrani_svetlost();
-    uporabi_svetlost();
+    nastavi_svetlost(web.arg("s").toInt(),true);
     web.sendHeader("Location","/"); web.send(303,"text/plain","");
   });
   web.on("/urnik", HTTP_POST, []() {
@@ -511,12 +515,15 @@ void setup() {
 
 //Serial.begin(115200);
 pixels.begin();
+WiFi.persistent(false);          //ne piši wifi nastavitev v flash ob vsakem zagonu
+WiFi.mode(WIFI_STA);             //brez ostanka dostopne točke v načinu AP+STA
+WiFi.setSleepMode(WIFI_NONE_SLEEP); //brez modemskega spanja: naprava je vedno dosegljiva
+WiFi.setAutoReconnect(true);
 WiFi.disconnect();
 EEPROM.begin(512); //Initialasing EEPROM
 led_vklopljena=(EEPROM.read(EEPROM_LED_STANJE)!=2); //spomni se stanja po izpadu elektrike
 preberi_urnik();
 preberi_svetlost();
-uporabi_svetlost();
 delay(10);
 //led_min=15;led_h=17;
 //for(int c=0;c<10;c++)
@@ -535,7 +542,12 @@ void loop() {
     pixels.show();delay(1);pixels.clear();
   }
   else{q=0;}
-  if(kontrola_zagnana){web.handleClient();MDNS.update();}
+  if(kontrola_zagnana){
+    bool je_povezan=(WiFi.status()==WL_CONNECTED);
+    if(je_povezan && !bil_povezan){MDNS.notifyAPChange();} //po ponovni povezavi osveži mDNS
+    bil_povezan=je_povezan;
+    web.handleClient();MDNS.update();
+  }
   while(connection!=1){yield();}
 }
 
